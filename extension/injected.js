@@ -6,16 +6,27 @@
 
   let musicKit = null;
   let stateInterval = null;
+  let retryTimer = null;
+  let listenersAttachedTo = null;
 
   // ─── Init ──────
   function init() {
+    let instance = null;
     try {
-      musicKit = MusicKit.getInstance();
+      instance = window.MusicKit && MusicKit.getInstance();
     } catch (e) {
       console.warn('[injected] MusicKit not ready:', e.message);
+    }
+
+    // MusicKit can exist on the window before Apple Music has configured it,
+    // so keep retrying until an instance is available
+    if (!instance) {
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(init, 1000);
       return;
     }
 
+    musicKit = instance;
     sendState();
     attachListeners();
 
@@ -24,29 +35,44 @@
     stateInterval = setInterval(sendState, 2000);
   }
 
-  // MusicKit may already be on the window
-  if (window.MusicKit) {
-    try { init(); } catch (_) {}
-  }
+  init();
   document.addEventListener('musickitloaded', () => {
     try { init(); } catch (_) {}
   });
 
   // ─── Attach MusicKit event listeners ──────
   function attachListeners() {
+    // init can run more than once; don't stack duplicate listeners on the same instance
+    if (listenersAttachedTo === musicKit) return;
+    listenersAttachedTo = musicKit;
+
     const evts = [
       MusicKit.Events.playbackStateDidChange,
       MusicKit.Events.nowPlayingItemDidChange,
       MusicKit.Events.playbackProgressDidChange,
     ];
     evts.forEach((evt) => {
-      try { musicKit.addEventListener(evt, sendState); } catch (_) {}
+      try { musicKit.addEventListener(evt, scheduleState); } catch (_) {}
     });
+  }
+
+  // playbackProgressDidChange fires many times a second; coalesce those into
+  // at most one state message every 500ms so we don't flood the relay
+  let stateTimer = null;
+  let lastSentAt = 0;
+  function scheduleState() {
+    if (stateTimer) return;
+    const wait = Math.max(0, 500 - (Date.now() - lastSentAt));
+    stateTimer = setTimeout(() => {
+      stateTimer = null;
+      sendState();
+    }, wait);
   }
 
   // ─── Post state to content.js ──────
   function sendState() {
     if (!musicKit) return;
+    lastSentAt = Date.now();
 
     let title = '', artist = '', album = '', artwork = '';
     let currentTime = 0, duration = 0;
@@ -68,6 +94,9 @@
 
     let shuffleMode = 0;
     try { shuffleMode = musicKit.shuffleMode ?? 0; } catch (_) {}
+
+    let volume = 1;
+    try { volume = typeof musicKit.volume === 'number' ? musicKit.volume : 1; } catch (_) {}
 
     // next 20 items from current queue position
     let queue = [];
@@ -97,14 +126,16 @@
       artwork,
       repeatMode,
       shuffleMode,
+      volume,
       queue,
-    }, '*');
+    }, window.location.origin);
   }
 
   // ─── Artwork URL helper ──────
   function getArtworkUrl(item, size = 300) {
     try {
-      return MusicKit.formatArtworkURL(item.artwork, size, size);
+      const url = MusicKit.formatArtworkURL(item.artwork || item.attributes?.artwork, size, size);
+      if (typeof url === 'string' && url) return url;
     } catch (_) {}
 
     try {

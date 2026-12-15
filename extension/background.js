@@ -10,7 +10,8 @@ let remoteCount = 0;
 
 // ─── Keep-alive ──────
 // MV3 service workers die after ~30s of inactivity, alarm keeps it and the WS alive
-chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
+// (Chrome's minimum alarm period is 30s; anything lower is clamped with a warning)
+chrome.alarms.create('keepAlive', { periodInMinutes: 0.5 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'keepAlive') {
@@ -95,7 +96,10 @@ async function forwardToContentScript(data) {
 async function getAppleMusicTabId() {
   return new Promise((resolve) => {
     chrome.tabs.query({ url: 'https://music.apple.com/*' }, (tabs) => {
-      resolve(tabs && tabs.length > 0 ? tabs[0].id : null);
+      if (!tabs || tabs.length === 0) return resolve(null);
+      // with several Apple Music tabs open, prefer the one actually playing audio
+      const tab = tabs.find(t => t.audible) || tabs.find(t => t.active) || tabs[0];
+      resolve(tab.id);
     });
   });
 }
@@ -107,13 +111,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const { type: _ignored, ...payload } = message;
     send({ type: 'state', ...payload });
     sendResponse({ ok: true });
+    return false;
   }
 
   if (message.type === 'GET_STATUS') {
     sendResponse({ connected: isConnected, relayUrl: RELAY_WS_URL, remoteCount });
+    return false;
   }
 
-  return true;
+  // not ours — don't hold the message channel open
+  return false;
 });
 
 function broadcastStatus() {

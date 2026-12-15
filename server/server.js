@@ -68,14 +68,41 @@ app.post('/api/suggestions', async (req, res) => {
         ]
       : textPrompt;
 
-    const message = await anthropic.messages.create({
+    const ask = (c) => anthropic.messages.create({
       model:      'claude-opus-4-6',
-      max_tokens: 256,
-      messages: [{ role: 'user', content }],
+      max_tokens: 512,
+      messages: [{ role: 'user', content: c }],
     });
 
-    const raw = message.content[0].text.trim().replace(/^```[\w]*\n?/, '').replace(/\n?```$/, '');
-    const suggestions = JSON.parse(raw);
+    // if the artwork URL can't be fetched by the API, retry with text only
+    let message;
+    try {
+      message = await ask(content);
+    } catch (err) {
+      if (!artwork) throw err;
+      console.warn('[suggestions] Retrying without artwork:', err.message);
+      message = await ask(textPrompt);
+    }
+
+    // pull the JSON array out even if the model wraps it in prose or code fences
+    const text  = message.content.find(b => b.type === 'text')?.text || '';
+    const start = text.indexOf('[');
+    const end   = text.lastIndexOf(']');
+    if (start === -1 || end <= start) throw new Error('No JSON array in model response');
+    const parsed = JSON.parse(text.slice(start, end + 1));
+
+    // keep only well-formed, unique entries
+    const seen = new Set();
+    const suggestions = (Array.isArray(parsed) ? parsed : [])
+      .filter(s => s && typeof s.title === 'string' && typeof s.artist === 'string' && s.title && s.artist)
+      .map(s => ({ title: s.title, artist: s.artist }))
+      .filter(s => {
+        const k = `${s.title}|${s.artist}`.toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      })
+      .slice(0, 5);
 
     // cache and cap size so memory doesn't grow forever
     suggestionsCache.set(cacheKey, suggestions);
@@ -196,17 +223,28 @@ wss.on('connection', (ws) => {
     broadcastHeadcount();
   });
 
+  // mark alive on every pong so dead connections can be detected below
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   ws.on('error', (err) => {
     console.error('[server] WebSocket error:', err.message);
   });
 
-  // Cloud Run closes idle connections, so we ping every 30s to keep them alive
+  // Cloud Run closes idle connections, so we ping every 30s to keep them alive.
+  // A client that didn't answer the previous ping (e.g. a phone that dropped off
+  // the network) is terminated so it stops counting as a host/remote.
   const pingInterval = setInterval(() => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.ping();
-    } else {
+    if (ws.readyState !== WebSocket.OPEN) {
       clearInterval(pingInterval);
+      return;
     }
+    if (!ws.isAlive) {
+      ws.terminate();
+      return;
+    }
+    ws.isAlive = false;
+    ws.ping();
   }, 30000);
 
   ws.on('close', () => clearInterval(pingInterval));

@@ -9,6 +9,7 @@ RUN cd server && npm install --production
 # Copy server and remote UI
 COPY server/ ./server/
 COPY remote/ ./remote/
+COPY assets/ ./assets/
 
 EXPOSE 8080
 

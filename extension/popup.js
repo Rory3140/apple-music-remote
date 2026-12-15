@@ -8,10 +8,14 @@ const copyFeedback = document.getElementById('copyFeedback');
 const remotesRow   = document.getElementById('remotesRow');
 const remotesText  = document.getElementById('remotesText');
 
+// relay URL as reported by the background worker (not read back from the DOM,
+// which shows a placeholder while disconnected)
+let relayWsUrl = null;
+
 // ─── Get current status from background worker ──────
 chrome.runtime.sendMessage({ type: 'GET_STATUS' }, (response) => {
   if (chrome.runtime.lastError) {
-    setStatus(false, '—', 0);
+    setStatus(false, null, 0);
     return;
   }
   if (response) {
@@ -22,7 +26,7 @@ chrome.runtime.sendMessage({ type: 'GET_STATUS' }, (response) => {
 // listen for live updates while popup is open
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === 'CONNECTION_STATUS') {
-    setStatus(message.connected, serverUrl.textContent, message.remoteCount || 0);
+    setStatus(message.connected, relayWsUrl, message.remoteCount || 0);
   }
 });
 
@@ -35,7 +39,8 @@ function setStatus(connected, relayUrl, remoteCount) {
     statusDot.className = 'dot disconnected';
     statusText.textContent = 'Not connected';
   }
-  serverUrl.textContent = relayUrl || '—';
+  if (relayUrl) relayWsUrl = relayUrl;
+  serverUrl.textContent = relayWsUrl || '—';
 
   if (remoteCount > 0) {
     remotesRow.style.display = 'flex';
@@ -47,7 +52,11 @@ function setStatus(connected, relayUrl, remoteCount) {
 
 // ─── Copy remote link ──────
 copyBtn.addEventListener('click', () => {
-  const relay = serverUrl.textContent || 'http://localhost:3000';
+  if (!relayWsUrl) {
+    copyFeedback.textContent = 'Relay URL unknown';
+    return;
+  }
+  const relay = relayWsUrl;
   // convert wss:// → https:// so the URL is openable in a browser
   const remoteUrl = relay.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/$/, '') + '/remote';
 

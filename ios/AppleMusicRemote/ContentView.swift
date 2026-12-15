@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var isScrubbing  = false
     @State private var scrubRatio:  Double = 0
     @State private var volumeValue: Double = 0.8
+    @State private var isAdjustingVolume = false
+    @State private var lastVolumeSent: Date = .distantPast
 
     // while scrubbing we show the drag position, otherwise real playback time
     private var displayProgress: Double {
@@ -176,8 +178,7 @@ struct ContentView: View {
                         }
                         .onEnded { val in
                             let ratio    = max(0, min(1, val.location.x / geo.size.width))
-                            let seekTime = ratio * ws.musicState.duration
-                            ws.sendCommand("SEEK", extra: ["seekTime": seekTime])
+                            ws.seek(to: ratio * ws.musicState.duration)
                             isScrubbing  = false
                         }
                 )
@@ -263,10 +264,22 @@ struct ContentView: View {
                 .font(.system(size: 14))
                 .foregroundColor(.amMuted)
 
-            Slider(value: $volumeValue, in: 0...1)
+            Slider(value: $volumeValue, in: 0...1, onEditingChanged: { editing in
+                isAdjustingVolume = editing
+                // always send the final value when the drag ends
+                if !editing { sendVolume(volumeValue) }
+            })
                 .tint(.white)
                 .onChange(of: volumeValue, perform: { newVal in
-                    ws.sendCommand("SET_VOLUME", extra: ["volume": newVal])
+                    // only user drags send commands (not syncs from the host),
+                    // and throttle them so a drag doesn't flood the relay
+                    guard isAdjustingVolume,
+                          Date().timeIntervalSince(lastVolumeSent) > 0.12 else { return }
+                    sendVolume(newVal)
+                })
+                .onChange(of: ws.musicState.volume, perform: { hostVolume in
+                    guard let v = hostVolume, !isAdjustingVolume else { return }
+                    volumeValue = v
                 })
 
             Image(systemName: "speaker.wave.3.fill")
@@ -312,6 +325,11 @@ struct ContentView: View {
     }
 
     // MARK: - Helpers
+
+    private func sendVolume(_ value: Double) {
+        lastVolumeSent = Date()
+        ws.sendCommand("SET_VOLUME", extra: ["volume": value])
+    }
 
     private func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "0:00" }

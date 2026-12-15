@@ -28,8 +28,8 @@ window.addEventListener('message', (event) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (['PLAY', 'PAUSE', 'TOGGLE_PLAY', 'NEXT', 'PREV', 'SEEK', 'SET_VOLUME', 'SET_REPEAT', 'SET_SHUFFLE', 'PLAY_QUEUE_ITEM', 'PLAY_SUGGESTION'].includes(message.type)) {
     // Forwards command into the page scope so injected.js can act on it
-    window.postMessage(message, '*');
+    window.postMessage(message, window.location.origin);
     sendResponse({ ok: true });
   }
-  return true;
+  return false;
 });

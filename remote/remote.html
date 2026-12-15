@@ -749,6 +749,10 @@
   let reconnectTimer   = null;
   let isScrubbing      = false;
   let lastSuggestedKey = null; // track key we last fetched suggestions for
+  let suggestionsReqId = 0;    // ignore responses for tracks we've since moved past
+  let lastQueueKey     = null; // skip re-rendering the queue when it hasn't changed
+  let isAdjustingVolume = false;
+  let volumeIdleTimer   = null;
 
   // ─── WebSocket ──────
   function connect() {
@@ -779,7 +783,7 @@
     ws.onerror = () => {};
   }
 
-  function scheduleReconnect() { reconnectTimer = setTimeout(connect, 3000); }
+  function scheduleReconnect() { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); }
   function send(data) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); }
 
   // ─── Headcount ──────
@@ -807,10 +811,11 @@
     trackAlbum.textContent  = data.album  || '';
 
     if (data.artwork) {
-      if (data.artwork !== artworkImg.src) artworkImg.src = data.artwork;
+      if (data.artwork !== artworkImg.getAttribute('src')) artworkImg.src = data.artwork;
       artworkWrap.classList.remove('no-artwork');
     } else {
-      artworkImg.src = '';
+      // src = '' would make the browser re-request the page itself
+      artworkImg.removeAttribute('src');
       artworkWrap.classList.add('no-artwork');
     }
     artworkWrap.classList.toggle('playing', isPlaying);
@@ -833,6 +838,11 @@
       timeDuration.textContent = formatTime(duration);
     }
 
+    // keep the slider in sync with the host unless the user is dragging it
+    if (typeof data.volume === 'number' && !isAdjustingVolume) {
+      volumeSlider.value = Math.round(data.volume * 100);
+    }
+
     if (Array.isArray(data.queue)) updateQueue(data.queue);
 
     // fetch AI suggestions whenever the track changes
@@ -845,6 +855,8 @@
 
   // ─── AI Suggestions ──────
   function fetchSuggestions(title, artist, album, artwork, queue) {
+    const reqId = ++suggestionsReqId;
+    const isStale = () => reqId !== suggestionsReqId;
     // show skeletons in the queue sheet while waiting
     suggestionsHeader.style.display = 'flex';
     suggestionsList.innerHTML = [1, 2, 3, 4].map(() => '<div class="suggestion-skeleton"></div>').join('');
@@ -856,6 +868,7 @@
     })
       .then(r => r.json())
       .then(({ suggestions }) => {
+        if (isStale()) return;
         if (!suggestions || suggestions.length === 0) {
           suggestionsHeader.style.display = 'none';
           suggestionsList.innerHTML = '';
@@ -873,6 +886,7 @@
             })
             .catch(() => null)
         )).then(results => {
+          if (isStale()) return;
           const verified = results.filter(Boolean);
           if (verified.length === 0) {
             suggestionsHeader.style.display = 'none';
@@ -898,6 +912,7 @@
         });
       })
       .catch(() => {
+        if (isStale()) return;
         suggestionsHeader.style.display = 'none';
         suggestionsList.innerHTML = '';
       });
@@ -905,6 +920,12 @@
 
   // ─── Queue sheet ──────
   function updateQueue(items) {
+    // state arrives several times a second; rebuilding the list each time
+    // reloads artwork and can swallow taps, so only render on real changes
+    const key = JSON.stringify(items);
+    if (key === lastQueueKey) return;
+    lastQueueKey = key;
+
     if (items.length === 0) {
       queueList.innerHTML = '<div class="queue-empty">Nothing queued</div>';
       return;
@@ -1054,7 +1075,12 @@
     isScrubbing = false;
     clearTimeout(scrubSeekTimer);
     const ratio = getRatioFromEvent(e.changedTouches ? { clientX: e.changedTouches[0].clientX } : e);
-    sendCommand('SEEK', { seekTime: ratio * duration });
+    const seekTime = ratio * duration;
+    // show the new position right away instead of snapping back until the next state update
+    currentTime = seekTime;
+    progressFill.style.width = (ratio * 100) + '%';
+    timeElapsed.textContent  = formatTime(seekTime);
+    sendCommand('SEEK', { seekTime });
   }
 
   progressTrack.addEventListener('mousedown', onScrubStart);
@@ -1066,6 +1092,9 @@
 
   let volumeTimer = null;
   volumeSlider.addEventListener('input', () => {
+    isAdjustingVolume = true;
+    clearTimeout(volumeIdleTimer);
+    volumeIdleTimer = setTimeout(() => { isAdjustingVolume = false; }, 1500);
     clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => sendCommand('SET_VOLUME', { volume: volumeSlider.value / 100 }), 120);
   });

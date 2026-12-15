@@ -22,12 +22,14 @@ class WebSocketManager: ObservableObject {
 
     func connect() {
         cancelTasks()
+        // close any previous socket so it doesn't linger as a ghost remote on the server
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
         let task = URLSession.shared.webSocketTask(with: serverURL)
         webSocketTask = task
+        isConnected = false
         task.resume()
         sendRaw(["type": "register", "role": "remote"])
-        isConnected = true
-        receiveTask = Task { await receiveLoop() }
+        receiveTask = Task { await receiveLoop(task) }
     }
 
     func disconnect() {
@@ -35,6 +37,7 @@ class WebSocketManager: ObservableObject {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         isConnected   = false
+        hostConnected = false
     }
 
     private func cancelTasks() {
@@ -46,21 +49,25 @@ class WebSocketManager: ObservableObject {
 
     // MARK: - Receive loop
 
-    private func receiveLoop() async {
-        guard let task = webSocketTask else { return }
+    private func receiveLoop(_ task: URLSessionWebSocketTask) async {
         do {
             while !Task.isCancelled {
                 let message = try await task.receive()
+                guard task === webSocketTask else { return }
+                // only report connected once the server has actually talked to us
+                isConnected = true
                 if case .string(let text) = message { handleMessage(text) }
             }
         } catch {
-            guard !Task.isCancelled else { return }
-            isConnected = false
+            guard !Task.isCancelled, task === webSocketTask else { return }
+            isConnected   = false
+            hostConnected = false
             scheduleReconnect()
         }
     }
 
     private func scheduleReconnect() {
+        reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
@@ -81,8 +88,10 @@ class WebSocketManager: ObservableObject {
         case "state":             applyState(json)
         case "host_connected":    hostConnected = true
         case "host_disconnected":
-            hostConnected = false
-            musicState    = MusicState()
+            hostConnected    = false
+            musicState       = MusicState()
+            suggestions      = []
+            lastSuggestedKey = ""
         case "headcount":
             remoteCount = (json["remotes"] as? Int) ?? 0
         default: break
@@ -105,15 +114,21 @@ class WebSocketManager: ObservableObject {
 
         if let v = json["repeatMode"]  as? Int { musicState.repeatMode  = v }
         if let v = json["shuffleMode"] as? Int { musicState.shuffleMode = v }
+        if let v = json["volume"]      as? Double { musicState.volume = v }
 
         if let q = json["queue"] as? [[String: Any]] {
-            musicState.queue = q.map {
-                QueueItem(
-                    title:      ($0["title"]      as? String) ?? "",
-                    artist:     ($0["artist"]     as? String) ?? "",
-                    artworkURL: ($0["artwork"]    as? String).flatMap(URL.init),
-                    queueIndex: ($0["queueIndex"] as? Int)    ?? 0
+            var seen: [String: Int] = [:]
+            musicState.queue = q.enumerated().map { (offset, entry) -> QueueItem in
+                var item = QueueItem(
+                    title:      (entry["title"]      as? String) ?? "",
+                    artist:     (entry["artist"]     as? String) ?? "",
+                    artworkURL: (entry["artwork"]    as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) },
+                    queueIndex: (entry["queueIndex"] as? Int)    ?? offset
                 )
+                let base = item.id
+                item.occurrence = seen[base, default: 0]
+                seen[base] = item.occurrence + 1
+                return item
             }
         }
 
@@ -129,9 +144,16 @@ class WebSocketManager: ObservableObject {
 
     // calls the relay's /api/suggestions endpoint then verifies each result against iTunes
     func fetchSuggestions() async {
+        // remember which track this request is for, so a slow response for an
+        // earlier track can't overwrite suggestions for the current one
+        let requestKey = "\(musicState.title)|\(musicState.artist)"
+
         var request = URLRequest(url: URL(string: "\(apiBase)/api/suggestions")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        if lastSuggestedKey != requestKey { return }
+        suggestions = []
 
         let body: [String: Any] = [
             "title":   musicState.title,
@@ -175,14 +197,24 @@ class WebSocketManager: ObservableObject {
                 }
             }
             for await result in group {
-                if let s = result { verified.append(s) }
+                if let s = result, !verified.contains(where: { $0.id == s.id }) {
+                    verified.append(s)
+                }
             }
         }
 
+        guard requestKey == lastSuggestedKey else { return }
         suggestions = verified
     }
 
     // MARK: - Send
+
+    // seek and reflect the new position immediately, rather than snapping back
+    // to the old time until the host's next state update arrives
+    func seek(to seconds: Double) {
+        musicState.currentTime = seconds
+        sendCommand("SEEK", extra: ["seekTime": seconds])
+    }
 
     func sendCommand(_ action: String, extra: [String: Any] = [:]) {
         var payload: [String: Any] = ["type": "command", "action": action]
